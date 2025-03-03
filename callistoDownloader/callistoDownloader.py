@@ -99,10 +99,8 @@ def days(select_year, select_month):
 	assert (datetime.date.today().year >= select_year), "The year {} has not yet occurred".format(select_year)
 	# 
 
-	if select_month < 10:
-		select_month_str = '0'+str(select_month)
-	else:
-		select_month_str = str(select_month)
+	select_month_str = str(select_month).zfill(2)
+	
 	select_year_str = str(select_year)
 	
 	# data unavaiability
@@ -224,7 +222,7 @@ def instrument_codes():
 
 
 
-def download(select_year, select_month, select_day, instruments):
+def download(select_year, select_month, select_day, instruments, hierarchy=True, download_dir='e-Callisto/'):
 	"""
 
 	Downloads files for set of instruments for given date.
@@ -250,22 +248,20 @@ def download(select_year, select_month, select_day, instruments):
 	assert (select_day >= 1 and select_day <=31 and type(select_day) == int), "Day must be a valid number."
 	assert (type(instruments) == str), "Fourth parameter must be a string: either an instrument ID or a wildstring."
 	
-	if select_month < 10:
-			select_month_str = '0'+str(select_month)
-	else:
-		select_month_str = str(select_month)
+	select_month_str = str(select_month).zfill(2)
+	
 	select_year_str = str(select_year)
 
-	if select_day < 10:
-		select_day_str = '0'+str(select_day)
-	else:
-		select_day_str = str(select_day)
+	select_day_str = str(select_day).zfill(2)
+ 
+	if(download_dir[-1] != '/'):
+		download_dir += '/'
 
 	# date error handling 
 	try:
 		select_date = datetime.date.fromisoformat('{}-{}-{}'.format(select_year_str, select_month_str, select_day_str))
 	except:
-		raise ValueError("{}-{}-{} Date is invalid".format(select_year_str, select_month_str, d_str)) from None
+		raise ValueError("{}-{}-{} Date is invalid".format(select_year_str, select_month_str, select_day_str)) from None
 	assert (select_date <= datetime.date.today()), "{}-{}-{} The date has not yet occurred".format(select_year_str, select_month_str, select_day_str)
 
 	url_day = url + select_year_str + '/' + select_month_str + '/' + select_day_str + '/'
@@ -301,15 +297,28 @@ def download(select_year, select_month, select_day, instruments):
 
 			req_files = [i for i in all_files if i.split('_')[0] == instruments]
 			
-			for i in tqdm(range(len(req_files)), desc = "Downloading", ncols=100):
-				if not os.path.isdir('e-Callisto/{}/{}/{}'.format(select_year_str,select_month_str,select_day_str)):
-					os.makedirs('e-Callisto/{}/{}/{}'.format(select_year_str,select_month_str,select_day_str))
-				counter += 1
-				if(os.path.exists('e-Callisto/{}/{}/{}/{}'.format(select_year_str,select_month_str,select_day_str,req_files[i]))):
-					continue
-				urllib.request.urlretrieve(url_day+req_files[i], 'e-Callisto/{}/{}/{}/{}'.format(select_year_str,select_month_str,select_day_str,req_files[i])) 
+			# hierarchical directory creation
+			if(hierarchy):
+				for i in tqdm(range(len(req_files)), desc = "Downloading", ncols=100):
+					if not os.path.isdir('{}{}/{}/{}'.format(download_dir,select_year_str,select_month_str,select_day_str)):
+						os.makedirs('{}{}/{}/{}'.format(download_dir,select_year_str,select_month_str,select_day_str))
+					counter += 1
+					if(os.path.exists('{}{}/{}/{}/{}'.format(download_dir,select_year_str,select_month_str,select_day_str,req_files[i]))):
+						continue
+					urllib.request.urlretrieve(url_day+req_files[i], '{}{}/{}/{}/{}'.format(download_dir,select_year_str,select_month_str,select_day_str,req_files[i])) 
 
-			print('{}-{}-{} {} files downloaded'.format(select_year_str, select_month_str, select_day_str, instruments))
+				print('{}-{}-{} {} files downloaded'.format(select_year_str, select_month_str, select_day_str, instruments))
+			# non-hierarchical directory creation		
+			else:
+				for i in tqdm(range(len(req_files)), desc = "Downloading", ncols=100):
+					if not os.path.isdir(download_dir):
+						os.makedirs(download_dir)
+					counter += 1
+					if(os.path.exists('{}{}'.format(download_dir,req_files[i]))):
+						continue
+					urllib.request.urlretrieve(url_day+req_files[i], '{}{}'.format(download_dir,req_files[i]))
+
+				print('{}-{}-{} {} files downloaded'.format(select_year_str, select_month_str, select_day_str, instruments))
 		
 		# no else statement since the instrument is checked in unique_ID before
 
@@ -328,16 +337,26 @@ def download(select_year, select_month, select_day, instruments):
 
 			req_files = [i for i in all_files if i.startswith(instruments[:-1])]
 
-			for i in tqdm(range(len(req_files)), desc = "Downloading", ncols=100):
+			# hierarchical directory creation
+			if(hierarchy):
+				for i in tqdm(range(len(req_files)), desc = "Downloading", ncols=100):
+					
+					if not os.path.isdir('{}{}/{}/{}'.format(download_dir,select_year_str,select_month_str,select_day_str)):
+						os.makedirs('{}{}/{}/{}'.format(download_dir,select_year_str,select_month_str,select_day_str))
+					counter += 1
+					if(os.path.exists('{}{}/{}/{}/{}'.format(download_dir,select_year_str,select_month_str,select_day_str,req_files[i]))):
+						continue
+					urllib.request.urlretrieve(url_day+req_files[i], '{}{}/{}/{}/{}'.format(download_dir,select_year_str,select_month_str,select_day_str,req_files[i])) 
 				
-				if not os.path.isdir('e-Callisto/{}/{}/{}'.format(select_year_str,select_month_str,select_day_str)):
-					os.makedirs('e-Callisto/{}/{}/{}'.format(select_year_str,select_month_str,select_day_str))
-				counter += 1
-				if(os.path.exists('e-Callisto/{}/{}/{}/{}'.format(select_year_str,select_month_str,select_day_str,req_files[i]))):
-					continue
-				urllib.request.urlretrieve(url_day+req_files[i], 'e-Callisto/{}/{}/{}/{}'.format(select_year_str,select_month_str,select_day_str,req_files[i])) 
-				
-
+			# non-hierarchical directory creation		
+			else:
+				for i in tqdm(range(len(req_files)), desc = "Downloading", ncols=100):
+					if not os.path.isdir(download_dir):
+						os.makedirs(download_dir)
+					counter += 1
+					if(os.path.exists('{}{}'.format(download_dir,req_files[i]))):
+						continue
+					urllib.request.urlretrieve(url_day+req_files[i], '{}{}'.format(download_dir,req_files[i]))
 
 			print('{}-{}-{} {} files downloaded'.format(select_year_str, select_month_str, select_day_str, instruments))
 		
