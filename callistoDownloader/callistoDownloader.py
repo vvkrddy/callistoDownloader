@@ -1,31 +1,137 @@
 import requests
 import os
-import urllib.request
+import errno
+import shutil
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from time import monotonic
+from urllib.parse import urljoin, urlsplit
 from bs4 import BeautifulSoup
 import re
 import datetime
-import numpy as np
 from tqdm import tqdm
 
-url = 'http://soleil80.cs.technik.fhnw.ch/solarradio/data/2002-20yy_Callisto/'
+url = 'https://soleil.i4ds.ch/solarradio/data/2002-20yy_Callisto/'
+
+REQUEST_TIMEOUT = (10, 30)
+MAX_LISTING_BYTES = 8 * 1024 * 1024
+MAX_FILE_BYTES = 64 * 1024 * 1024
+MAX_DOWNLOAD_BYTES = 1024 * 1024 * 1024
+MAX_DOWNLOAD_FILES = 10000
+MAX_RESPONSE_SECONDS = 300
+
+
+def _close_redirect(response, **kwargs):
+	# Close the response before Requests reads the redirect body.
+	if response.is_redirect or response.is_permanent_redirect:
+		response.close()
+
+
+def _get_response(address):
+	# Examine each redirect before the next HTTP request.
+	for _ in range(6):
+		if urlsplit(address).scheme != 'https':
+			raise ValueError('Only HTTPS archive URLs are allowed')
+		response = requests.get(address, timeout=REQUEST_TIMEOUT, stream=True,
+								allow_redirects=False, hooks={'response': _close_redirect})
+		if response.is_redirect or response.is_permanent_redirect:
+			location = response.headers.get('Location')
+			response.close()
+			if not location:
+				raise ValueError('Archive redirect has no destination')
+			address = urljoin(address, location)
+			continue
+		try:
+			response.raise_for_status()
+		except Exception:
+			response.close()
+			raise
+		return response
+	raise ValueError('Too many archive redirects')
+
+
+def _chunks(response, limit, decode_content=True):
+	length = response.headers.get('Content-Length')
+	if length is not None and int(length) > limit:
+		raise ValueError('Archive response exceeds the byte limit')
+	size = 0
+	started = monotonic()
+	if decode_content:
+		chunks = response.iter_content(chunk_size=64 * 1024)
+	else:
+		chunks = response.raw.stream(64 * 1024, decode_content=False)
+	for chunk in chunks:
+		size += len(chunk)
+		if size > limit:
+			raise ValueError('Archive response exceeds the byte limit')
+		if monotonic() - started > MAX_RESPONSE_SECONDS:
+			raise TimeoutError('Archive response exceeded the time limit')
+		yield chunk
+	if (length is not None and
+			(not decode_content or
+			 response.headers.get('Content-Encoding', 'identity').lower() == 'identity') and
+			size != int(length)):
+		raise ValueError('Archive response ended before the declared content length')
+
+
+def _listing(address):
+	with _get_response(address) as response:
+		content = b''.join(_chunks(response, MAX_LISTING_BYTES))
+	return BeautifulSoup(content, 'html.parser')
+
+
+def _safe_filename(name):
+	return re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]*\.fit\.gz', name) is not None
+
+
+def _publish_file(source, destination):
+	try:
+		os.link(source, destination)
+		return True
+	except FileExistsError:
+		return False
+	except OSError as error:
+		if error.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS, errno.EXDEV):
+			raise
+
+	# If hard links are not available, make a new destination file.
+	try:
+		output = destination.open('xb')
+	except FileExistsError:
+		return False
+	try:
+		with output, source.open('rb') as input_file:
+			shutil.copyfileobj(input_file, output)
+	except BaseException:
+		destination.unlink()
+		raise
+	return True
+
+
+def _download_file(address, destination, limit):
+	# Complete the file transfer before the destination file creation.
+	with NamedTemporaryFile(dir=destination.parent, delete=False) as temporary:
+		temporary_path = Path(temporary.name)
+		try:
+			with _get_response(address) as response:
+				size = 0
+				for chunk in _chunks(response, limit, decode_content=False):
+					temporary.write(chunk)
+					size += len(chunk)
+			temporary.close()
+			if _publish_file(temporary_path, destination):
+				return size
+			return 0
+		finally:
+			temporary.close()
+			temporary_path.unlink()
+
 
 def years():
+	"""Return available archive years as a list of strings.
 	"""
 
-	Returns those years for which any data (irrespective of instruments) is available. 
-
-	Parameters
-	----------
-
-	Returns
-	-------
-	years : list
-		a list of strings representing the years for which data is available
-
-	"""
-
-	page = requests.get(url)
-	soup = BeautifulSoup(page.content, 'html.parser')
+	soup = _listing(url)
 	years = []
 	for i in range(len(soup.find_all('a'))-6):
 		years.append(soup.find_all('a')[5+i].get_text()[0:-1])
@@ -34,87 +140,65 @@ def years():
 
 
 def months(select_year):
+	"""Return available archive months for the selected year.
+
+	select_year must be an integer with 4 digits.
+	The result is a list of strings.
 	"""
 
-	Returns those months for which any data (irrespective of instruments) is available, in the specified year.
-	
-	Parameters
-	----------
-	select_year: 
-		int
-
-	Returns
-	-------
-	months : list
-		a list of strings representing the months for which data is available in the given year
-
-	"""
-
-	# error handling
-	assert (len(str(select_year)) == 4 and type(select_year) == int), "The only argument year must be a 4-digit integer."
-	#
+	if not (len(str(select_year)) == 4 and type(select_year) == int):
+		raise ValueError("The only argument year must be a 4-digit integer.")
 
 	select_year_str = str(select_year)
-	
-	# data unavailability
-	assert (select_year_str in years()), "The specified year {} doesn't have any data".format(select_year)
-	#
-		
+
+	if not (select_year_str in years()):
+		raise ValueError("The specified year {} doesn't have any data".format(select_year))
+
 	url_year = url + select_year_str + '/'
-	page = requests.get(url_year)
-	soup = BeautifulSoup(page.content, 'html.parser')
+	soup = _listing(url_year)
 	months = []
 
 	for i in range(len(soup.find_all('a'))-5):
 		months.append(soup.find_all('a')[5+i].get_text()[0:-1])
-		
-	return months 
+
+	return months
 
 
 def days(select_year, select_month):
+	"""Return available archive days for the selected year and month.
+
+	select_year must be an integer with 4 digits.
+	select_month must be an integer from 1 to 12.
+	The result is a list of strings.
 	"""
 
-	Returns those days for which any data (irrespective of instruments) is available, in the specified month and year.
-
-	Parameters
-	----------
-	select_year: 
-		int
-	select_month: 
-		int
-	
-	Returns
-	-------
-	days : list
-		a list of strings representing the days for which data is available in the given month and year
-
-	"""
-
-	# error handling
-	assert (len(str(select_year)) == 4 and type(select_year) == int), "First argument year must be a 4-digit integer"
-	assert (type(select_month) == int), "Second argument month must be a valid integer"
-	assert (select_month >= 1 and select_month <=12), "Second argument month must be a valid integer"
+	if not (len(str(select_year)) == 4 and type(select_year) == int):
+		raise ValueError("First argument year must be a 4-digit integer")
+	if not (type(select_month) == int):
+		raise ValueError("Second argument month must be a valid integer")
+	if not (select_month >= 1 and select_month <=12):
+		raise ValueError("Second argument month must be a valid integer")
 	if(datetime.date.today().year == select_year):
-		assert (datetime.date.today().month >= select_month), "The month {} in {} has not yet occurred".format(select_month, select_year)
-	assert (datetime.date.today().year >= select_year), "The year {} has not yet occurred".format(select_year)
-	# 
+		if not (datetime.date.today().month >= select_month):
+			raise ValueError("The month {} in {} has not yet occurred".format(select_month, select_year))
+	if not (datetime.date.today().year >= select_year):
+		raise ValueError("The year {} has not yet occurred".format(select_year))
 
 	if select_month < 10:
 		select_month_str = '0'+str(select_month)
 	else:
 		select_month_str = str(select_month)
 	select_year_str = str(select_year)
-	
-	# data unavaiability
-	assert (select_year_str in years()), "The specified year {} doesn't have any data".format(select_year)
-	assert (select_month_str in months(select_year)), "The specified month {} in {} doesn't have any data".format(select_month, select_year)
-	#
+
+	if not (select_year_str in years()):
+		raise ValueError("The specified year {} doesn't have any data".format(select_year))
+	if not (select_month_str in months(select_year)):
+		raise ValueError("The specified month {} in {} doesn't have any data".format(select_month, select_year))
 
 	url_month = url + select_year_str + '/' + select_month_str + '/'
-	page = requests.get(url_month)
-	soup = BeautifulSoup(page.content, 'html.parser')
+	soup = _listing(url_month)
 	days = []
-	
+
 	for i in range(len(soup.find_all('a'))-5):
 		days.append(soup.find_all('a')[5+i].get_text()[0:-1])
 
@@ -122,224 +206,103 @@ def days(select_year, select_month):
 
 
 def which_years():
-	"""
-
-	Prints those years for which any data (irrespective of instruments) is available. 
-
-	Parameters
-	----------
-
-	Returns
-	-------
-	None
-
+	"""Print the available archive years.
 	"""
 
 	for i in years():
 		print(i,end="\t")
-	print("\n")	
+	print("\n")
 
 def which_months(select_year):
-	"""
-
-	Prints those months for which any data (irrespective of instruments) is available, in the specified year.
-	
-	Parameters
-	----------
-	select_year: 
-		int
-
-	Returns
-	-------
-	None
-
+	"""Print the available archive months for select_year.
 	"""
 
 	for i in months(select_year):
 		print(i,end="\t")
-	print("\n")	
+	print("\n")
 
 def which_days(select_year, select_month):
-	"""
-
-	Prints those days for which any data (irrespective of instruments) is available, in the specified month and year.
-
-	Parameters
-	----------
-	select_year: 
-		int
-	select_month: 
-		int
-	
-	Returns
-	-------
-	None
-
+	"""Print the available archive days for select_year and select_month.
 	"""
 
 	for i in days(select_year, select_month):
 		print(i,end='\t')
-	print("\n")	
+	print("\n")
 
 def instrument_codes():
+	"""Print instructions for instrument IDs and a reference address.
+
+	An instrument ID is the text before the first underscore in a filename.
+	For example, BLEN5M_20090411_100001_58.fit.gz has the instrument ID BLEN5M.
 	"""
 
-	Instrument codes are codes derived specifically for this package 
-	and each code corresponds to one of the instrument-location combination 
-	from link http://soleil.i4ds.ch/solarradio/data/readme.txt.
-
-	If the file name is BLEN5M_20090411_100001_58.fit.gz;
-	then the instrument code is the characters before the first underscore,
-	which in this case is BLEN5M.
-
-	This will download all spectrograms from all antenna types at Blein, Switzerland.
-
-	OR
-
-	From the http://soleil80.cs.technik.fhnw.ch/solarradio/data/2002-20yy_Callisto/
-	you can choose to visit the webpage of a particular day, say January 01, 2021;
-
-	The particular webpage for the day is http://soleil80.cs.technik.fhnw.ch/solarradio/data/2002-20yy_Callisto/2021/01/01/
-
-	Suppose, you would want to download files from ALASKA-ANCHORAGE files, 
-	then use the instrument code 'ALASKA-ANCHORAGE' as the fourth parameter in the download() function.
-
-
-	Parameters
-	----------
-
-	Returns
-	-------
-	INSTRUCTIONS
-
-	"""
-
-	s = "http://soleil.i4ds.ch/solarradio/data/readme.txt"
+	s = "https://soleil.i4ds.ch/solarradio/data/readme.txt"
 	print("Visit "+s)
-	
+
 	print("If the file name is BLEN5M_20090411_100001_58.fit.gz; \
 		\nthen the instrument code is the characters before the first underscore.\
 		\nwhich in this case is BLEN5M\
-		\n\nThis will download all spectrograms from all antenna types at Blein, Switzerland")
+		\n\nThis will download all spectrograms from all antenna types at Bleien, Switzerland")
 
 
 
 def download(select_year, select_month, select_day, instruments):
+	"""Download archive files for 1 date and 1 instrument ID or prefix.
+
+	select_year, select_month, and select_day must be integers.
+	The date must be correct and not after today.
+	instruments must be an instrument ID, a prefix with a last *, or *.
+	The function writes files below e-Callisto in the current directory.
+	The function keeps existing files and removes files that are not fully written after an error.
 	"""
 
-	Downloads files for set of instruments for given date.
-	The instruments can be a single instrument ID string or a wildcard string.
+	if type(select_year) is not int or not 1000 <= select_year <= 9999:
+		raise ValueError('Year must be a 4-digit integer')
+	if type(select_month) is not int or type(select_day) is not int:
+		raise ValueError('Month and day must be integers')
+	if not isinstance(instruments, str):
+		raise ValueError('Instrument must be a string')
+	if re.fullmatch(r'[A-Za-z0-9_-]+\*?|\*', instruments) is None:
+		raise ValueError('Instrument must be an ID or a prefix ending in *')
+	select_date = datetime.date(select_year, select_month, select_day)
+	if select_date > datetime.date.today():
+		raise ValueError('The date has not yet occurred')
 
-
-	Parameters
-	----------
-	select_year: int
-	select_month: int 
-	select_day: int 
-	instruments: 
-		str 
-
-	Returns
-	-------
-	None
-
-	"""
-
-	assert (len(str(select_year)) == 4 and type(select_year) == int), "Year must be a 4-digit integer."
-	assert (select_month >= 1 and select_month <=12 and type(select_month) == int), "Month must be a valid number."
-	assert (select_day >= 1 and select_day <=31 and type(select_day) == int), "Day must be a valid number."
-	assert (type(instruments) == str), "Fourth parameter must be a string: either an instrument ID or a wildstring."
-	
-	if select_month < 10:
-			select_month_str = '0'+str(select_month)
+	date_path = select_date.strftime('%Y/%m/%d')
+	url_day = url + date_path + '/'
+	soup = _listing(url_day)
+	all_files = []
+	for anchor in soup.find_all('a', href=True):
+		name = anchor['href']
+		if '.fit.gz' not in name:
+			continue
+		if not _safe_filename(name):
+			raise ValueError('Archive listing contains an unsafe filename')
+		all_files.append(name)
+	if instruments.endswith('*'):
+		req_files = [name for name in all_files if name.startswith(instruments[:-1])]
 	else:
-		select_month_str = str(select_month)
-	select_year_str = str(select_year)
+		req_files = [name for name in all_files if name.split('_')[0] == instruments]
+	req_files = list(dict.fromkeys(req_files))
+	if len(req_files) > MAX_DOWNLOAD_FILES:
+		raise ValueError('Archive selection exceeds the file count limit')
+	if not req_files:
+		print('No data found for instrument {} on {}'.format(instruments, select_date))
+		return
 
-	if select_day < 10:
-		select_day_str = '0'+str(select_day)
-	else:
-		select_day_str = str(select_day)
-
-	# date error handling 
-	try:
-		select_date = datetime.date.fromisoformat('{}-{}-{}'.format(select_year_str, select_month_str, select_day_str))
-	except:
-		raise ValueError("{}-{}-{} Date is invalid".format(select_year_str, select_month_str, d_str)) from None
-	assert (select_date <= datetime.date.today()), "{}-{}-{} The date has not yet occurred".format(select_year_str, select_month_str, select_day_str)
-
-	url_day = url + select_year_str + '/' + select_month_str + '/' + select_day_str + '/'
-	page = requests.get(url_day)
-	soup = BeautifulSoup(page.content, 'html.parser')
-
-	# assert '404 Not Found' in soup, '{}-{}-{} No data for the date'.format(select_year_str,select_month_str,select_day_str)
-
-	soup_list = list(soup.find_all('a'))
-	
-	assert len(soup_list) != 0, '{}-{}-{} No data for the date'.format(select_year_str,select_month_str,select_day_str)
-	
-	all_files = [re.search(r'href="(.*?)"', str(i)).group(1) for i in soup_list \
-				if '.fit.gz' in re.search(r'href="(.*?)"', str(i)).group(1)]
-	unique_ID = np.unique([i.split('_')[0] for i in all_files]) 
-
-
-	
-	if(instruments not in unique_ID and '*' not in instruments):
-		print('No data found for the instrument ID {} on the asked date {}-{}-{}'.format(instruments,select_year_str,select_month_str,select_day_str))
-	
-	elif(instruments in unique_ID):
-		
-		total_files = sum(instruments in s for s in all_files)
-
-		counter = 0
-		if(total_files > 0):
-
-			if(total_files > 1):
-				print("{} files will be downloaded.".format(total_files))
-			else:
-				print("{} file will be downloaded.".format(total_files))
-
-			req_files = [i for i in all_files if i.split('_')[0] == instruments]
-			
-			for i in tqdm(range(len(req_files)), desc = "Downloading", ncols=100):
-				if not os.path.isdir('e-Callisto/{}/{}/{}'.format(select_year_str,select_month_str,select_day_str)):
-					os.makedirs('e-Callisto/{}/{}/{}'.format(select_year_str,select_month_str,select_day_str))
-				counter += 1
-				if(os.path.exists('e-Callisto/{}/{}/{}/{}'.format(select_year_str,select_month_str,select_day_str,req_files[i]))):
-					continue
-				urllib.request.urlretrieve(url_day+req_files[i], 'e-Callisto/{}/{}/{}/{}'.format(select_year_str,select_month_str,select_day_str,req_files[i])) 
-
-			print('{}-{}-{} {} files downloaded'.format(select_year_str, select_month_str, select_day_str, instruments))
-		
-		# no else statement since the instrument is checked in unique_ID before
-
-	elif("*" in instruments):
-		
-		counter = 0
-		
-		total_files = sum(instruments[:-1] in s for s in all_files)
-
-		if(total_files > 0):
-
-			if(total_files > 1):
-				print("{} files will be downloaded.".format(total_files))
-			else:
-				print("{} file will be downloaded.".format(total_files))
-
-			req_files = [i for i in all_files if i.startswith(instruments[:-1])]
-
-			for i in tqdm(range(len(req_files)), desc = "Downloading", ncols=100):
-				
-				if not os.path.isdir('e-Callisto/{}/{}/{}'.format(select_year_str,select_month_str,select_day_str)):
-					os.makedirs('e-Callisto/{}/{}/{}'.format(select_year_str,select_month_str,select_day_str))
-				counter += 1
-				if(os.path.exists('e-Callisto/{}/{}/{}/{}'.format(select_year_str,select_month_str,select_day_str,req_files[i]))):
-					continue
-				urllib.request.urlretrieve(url_day+req_files[i], 'e-Callisto/{}/{}/{}/{}'.format(select_year_str,select_month_str,select_day_str,req_files[i])) 
-				
-
-
-			print('{}-{}-{} {} files downloaded'.format(select_year_str, select_month_str, select_day_str, instruments))
-		
-		else:
-			print("0 files found with starting string {}".format(instruments[:-1]))
+	directory = Path.cwd().resolve() / 'e-Callisto' / date_path
+	if directory.resolve() != directory:
+		raise ValueError('Download directory must not contain symlinks')
+	directory.mkdir(parents=True, exist_ok=True)
+	total_bytes = 0
+	file_label = 'file' if len(req_files) == 1 else 'files'
+	print('{} {} will be downloaded.'.format(len(req_files), file_label))
+	for name in tqdm(req_files, desc='Downloading', ncols=100):
+		destination = directory / name
+		if destination.resolve().parent != directory:
+			raise ValueError('Download destination escapes its directory')
+		if destination.exists() or destination.is_symlink():
+			continue
+		total_bytes += _download_file(url_day + name, destination,
+			min(MAX_FILE_BYTES, MAX_DOWNLOAD_BYTES - total_bytes))
+	print('Download complete for {} on {}'.format(instruments, select_date))

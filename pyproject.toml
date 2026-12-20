@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "callistoDownloader"
+dynamic = ["version"]
+description = "A Python package to download e-Callisto spectrograms"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Vivek Reddy Pininti" }]
+keywords = ["Solar", "Physics", "Astronomy", "Spectrogram"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Topic :: Scientific/Engineering :: Astronomy",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+]
+dependencies = [
+    "requests>=2.34.2,<3",
+    "beautifulsoup4>=4.15.0,<5",
+    "tqdm>=4.70.1,<5",
+    # Use the transport security corrections from September 2026.
+    "urllib3>=2.8.0,<3",
+]
+
+[project.urls]
+Source = "https://github.com/vvkrddy/callistoDownloader"
+Issues = "https://github.com/vvkrddy/callistoDownloader/issues"
+Changelog = "https://github.com/vvkrddy/callistoDownloader/blob/main/CHANGELOG.md"
+
+[dependency-groups]
+dev = [
+    "pip-audit>=2.10.1",
+    "setuptools>=84.2.1",
+    "twine>=7.0.0",
+    "wheel>=0.48.0",
+]
+
+[tool.setuptools.dynamic]
+version = { attr = "callistoDownloader.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["callistoDownloader", "callistoDownloader.*"]
