@@ -2,7 +2,6 @@ e-Callisto/
 **__pycache__/
 .ipynb_checkpoints/
 misc/
-tests
 dist/
 callistoDownloader.egg-info/
 build/
@@ -10,3 +9,4 @@ callistoDownloader/try.ipynb
 .pytest_cache/
 .vscode/
 local-dev.ipynb
+.venv/

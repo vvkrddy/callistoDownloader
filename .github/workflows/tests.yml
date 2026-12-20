@@ -1,0 +1,110 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.12", "3.15"]
+    env:
+      UV_PYTHON: ${{ matrix.python }}
+      UV_MANAGED_PYTHON: "true"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        with:
+          version: "0.13.5"
+      - name: Install the locked dependencies
+        run: uv sync --locked
+      - name: Show the Python version
+        run: uv run --locked python --version
+      - name: Do the tests
+        run: uv run --locked python -m unittest discover -s tests -v
+      - name: Do the tests with -O
+        run: uv run --locked python -O -m unittest discover -s tests
+      - name: Make the package files
+        run: uv build --no-build-isolation
+      - name: Inspect the package metadata
+        run: uv run --locked twine check dist/*
+
+  publish:
+    name: Publish to PyPI
+    needs: tests
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: pypi-publish
+      cancel-in-progress: false
+    environment:
+      name: pypi
+      url: https://pypi.org/project/callistoDownloader/
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      UV_PYTHON: "3.12"
+      UV_MANAGED_PYTHON: "true"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        with:
+          version: "0.13.5"
+      - name: Install the locked dependencies
+        run: uv sync --locked
+      - name: Inspect the release version
+        id: release
+        run: |
+          uv run --locked python - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+          from urllib.error import HTTPError
+          from urllib.request import urlopen
+          from callistoDownloader import __version__
+
+          address = f"https://pypi.org/pypi/callistoDownloader/{__version__}/json"
+          try:
+              with urlopen(address, timeout=30) as response:
+                  release = json.load(response)
+          except HTTPError as error:
+              if error.code != 404:
+                  raise
+              publish = True
+          else:
+              types = {item["packagetype"] for item in release["urls"]}
+              if not {"sdist", "bdist_wheel"}.issubset(types):
+                  raise SystemExit("The PyPI release is incomplete. Inspect the uploaded files.")
+              publish = False
+
+          if publish:
+              heading = rf"^## {re.escape(__version__)} - \d{{4}}-\d{{2}}-\d{{2}}$"
+              if not re.search(heading, Path("CHANGELOG.md").read_text(), re.MULTILINE):
+                  raise SystemExit("Set the release date in CHANGELOG.md before publication.")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write(f"publish={str(publish).lower()}\n")
+          print(f"Version {__version__}: {'publish' if publish else 'already on PyPI'}")
+          PY
+      - name: Make the package files
+        if: steps.release.outputs.publish == 'true'
+        run: uv build --no-build-isolation
+      - name: Inspect the package metadata
+        if: steps.release.outputs.publish == 'true'
+        run: uv run --locked twine check dist/*
+      - name: Publish the package files
+        if: steps.release.outputs.publish == 'true'
+        run: uv publish --trusted-publishing always dist/*
