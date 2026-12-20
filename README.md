@@ -3,257 +3,123 @@
 [![PyPI version](https://badge.fury.io/py/callistoDownloader.svg)](https://pypi.org/project/callistoDownloader/)
 [![CI](https://github.com/vvkrddy/callistoDownloader/actions/workflows/tests.yml/badge.svg?branch=main&event=push)](https://github.com/vvkrddy/callistoDownloader/actions/workflows/tests.yml)
 
-This package downloads solar radio spectrograms from the
+Download solar radio spectrograms from the
 [e-Callisto archive](https://soleil.i4ds.ch/solarradio/data/2002-20yy_Callisto/).
-A spectrogram shows radio intensity at different times and frequencies.
-The package must use Python 3.10 or a subsequent version.
+The package needs Python 3.10 or a subsequent version.
 
-See the [changelog](CHANGELOG.md) for the changes in each release.
+## Install
 
-## Install the package
-
-1. Install the published package:
-
-   ```sh
-   python -m pip install --upgrade callistoDownloader
-   ```
-
-To install this repository as an alternative, use this procedure:
-
-1. Open the root directory of the repository.
-2. Install the package:
-
-   ```sh
-   python -m pip install .
-   ```
-
-## Use the package
-
-1. Import the module:
-
-   ```python
-   from callistoDownloader import callistoDownloader as cd
-   ```
-
-2. Get the available years:
-
-   ```python
-   cd.which_years()
-   ```
-
-3. Get the available months for a year:
-
-   ```python
-   cd.which_months(2021)
-   ```
-
-4. Get the available days for a month:
-
-   ```python
-   cd.which_days(2021, 4)
-   ```
-
-5. Download the files for an instrument ID:
-
-   ```python
-   cd.download(2021, 4, 7, 'ALASKA-ANCHORAGE')
-   ```
-
-Each call to `download()` uses 1 date and 1 instrument ID or prefix.
-The archive supplies the available data.
-The package writes files below the current directory:
-
-```text
-e-Callisto/
-└── 2021/
-    └── 04/
-        └── 07/
-            └── ALASKA-ANCHORAGE_20210407_....fit.gz
+```sh
+python -m pip install --upgrade callistoDownloader
 ```
 
-## Terms
+## Download files
 
-These terms have specific meanings in this project:
+```python
+from callistoDownloader import callistoDownloader as cd
 
-- Archive: The e-Callisto server that holds the data files.
-- Spectrogram: Data that shows radio intensity at different times and frequencies.
-- Instrument ID: The text before the first underscore in an archive filename.
-- Prefix: The first part of an instrument ID.
-- Lockfile: The file `uv.lock`, which records specified dependency versions.
-- FITS: Flexible Image Transport System, the format of the data files.
-- gzip: The format of the `.gz` data files.
+cd.download(2021, 4, 7, 'ALASKA-ANCHORAGE')  # One instrument
+cd.download(2021, 4, 7, 'MRT*')             # IDs with this prefix
+cd.download(2021, 4, 7, '*')                # All instruments
+```
 
-MiB means 1,048,576 bytes.
-GiB means 1,073,741,824 bytes.
+Each call uses 1 date and 1 instrument string.
+Only a last `*` is permitted as a wildcard.
+Dates must be correct and must not be after today.
+An instrument ID is the text before the first underscore in an archive filename.
+See the [instrument reference](https://soleil.i4ds.ch/solarradio/data/readme.txt) for available IDs.
 
-## Functions
+Files go into `e-Callisto/YYYY/MM/DD/` below the current directory.
+Existing files remain unchanged.
+The progress display shows bytes and bytes per second (`B/s`) for each file.
 
-The module has these functions:
+## Find available dates
 
 | Function | Result |
 | --- | --- |
-| `years()` | A list of available years as strings. |
-| `months(year)` | A list of available months as strings. |
-| `days(year, month)` | A list of available days as strings. |
-| `which_years()` | Text that shows the available years. |
-| `which_months(year)` | Text that shows the available months. |
-| `which_days(year, month)` | Text that shows the available days. |
-| `instrument_codes()` | Text that gives instructions for instrument IDs and gives a reference address. |
-| `download(year, month, day, instruments)` | Files for 1 date and an instrument ID or prefix. |
+| `years()` | Available years as strings. |
+| `months(year)` | Available months as strings. |
+| `days(year, month)` | Available days as strings. |
+| `which_years()` | Prints available years. |
+| `which_months(year)` | Prints available months. |
+| `which_days(year, month)` | Prints available days. |
+| `instrument_codes()` | Prints instructions for instrument IDs and a reference address. |
 
-## Arguments
+## Timeouts and retries
 
-The date arguments must have these values:
-
-- The year must be an integer with 4 digits.
-- The month must be an integer from 1 to 12.
-- The day must be a correct integer for that month.
-
-A date after today is not correct.
-The function does not accept a list of dates.
-To download data for different dates, make a different call for each date.
-
-The `instruments` argument accepts these strings:
-
-- An instrument ID selects that instrument.
-- A prefix with a last `*` selects IDs with that prefix.
-- The string `*` selects all instruments.
-
-An instrument ID is the text before the first underscore in a filename.
-For example, `BLEN5M_20090411_100001_58.fit.gz` has the instrument ID `BLEN5M`.
-IDs and prefixes contain letters, digits, underscores, and hyphens.
-
-Use these examples for instrument selection:
+For a slow connection, increase the timeouts:
 
 ```python
-cd.download(2021, 4, 7, 'MRT1')
-cd.download(2021, 4, 7, 'MRT*')
+cd.download(2021, 10, 20, 'MRT*', timeout=(30, 120), retries=2)
 ```
 
-The [instrument reference](https://soleil.i4ds.ch/solarradio/data/readme.txt)
-and daily archive listings show the available IDs.
+`timeout` gives the connection timeout and read timeout in seconds.
+The read timeout limits the pause between incoming bytes, not the total transfer time.
+A single number sets both values.
+The default is `(10, 30)`; values must be positive and finite.
 
-## Controls for file transfers
+The default is 2 retries, with waits of 1 and 2 seconds.
+Each retry starts the listing or current file again and removes incomplete files.
+Completed files remain unchanged.
+Use `retries=0` to stop after the first error; the permitted range is 0 to 5.
+HTTP errors, certificate errors, and limit errors stop the call without a retry.
 
-The package uses HTTPS with certificate verification.
-The package rejects redirects to HTTP.
-A filename must have the `.fit.gz` extension.
-Before the extension, a filename can contain letters, digits, underscores, and hyphens.
-An incorrect filename causes `ValueError`.
-A symbolic link in the destination directory path also causes `ValueError`.
-
-The package does not replace destination files.
-If a file transfer has an error, the package removes the file that is not fully written.
-If a subsequent file transfer has an error, the package keeps the files from completed transfers.
-
-Some filesystems cannot make hard links.
-On these filesystems, the package writes data from a temporary file to the destination file.
-If there is a file at the destination path, the copy does not start.
-The destination file can be seen during this copy.
-If the copy has an error, the package removes the destination file.
-
-The package has these limits:
+## Transfer limits
 
 | Limit | Value |
 | --- | --- |
-| Connection timeout | 10 seconds |
-| Read timeout | 30 seconds |
-| Time check for a response | 5 minutes |
-| Size of a listing | 8 MiB |
-| Size of a file | 64 MiB |
-| Number of files for 1 call | 10,000 |
-| Total bytes for 1 call | 1 GiB |
+| Response time check | 5 minutes per attempt |
+| Listing size | 8 MiB |
+| File size | 64 MiB |
+| Files per call | 10,000 |
+| Completed transfer bytes per call | 1 GiB |
 
-The program measures the response time between chunks.
-The check does not give a fixed limit on total time.
-The module constants in `callistoDownloader.callistoDownloader` contain these limits.
+The response time check occurs between chunks; it is not a fixed total timeout.
+Failed attempts cause additional network traffic.
+MiB and GiB use powers of 1024.
 
-An HTTP error causes an exception.
-A transfer error also causes an exception.
-An incorrect argument causes `ValueError`.
-The package also examines arguments with `python -O`.
+Transfers use HTTPS with certificate verification.
+The package rejects redirects to HTTP, unsafe filenames, and symbolic links in the destination path.
+It removes incomplete files after an error.
+On filesystems without hard links, the destination file can be seen during the final copy.
 
-## Prepare the development environment
+## Development
 
 1. Install [uv](https://docs.astral.sh/uv/getting-started/installation/).
-2. Open the root directory of the repository.
-3. Make the virtual environment:
+2. Open the repository directory.
+3. Install the package and development tools in `.venv`:
 
    ```sh
    uv sync --locked --managed-python
    ```
 
-uv uses Python 3.12, as specified in `.python-version`.
-uv installs the package and development tools in `.venv`.
-uv selects `.venv` for these commands.
-A system installation of Python is not necessary.
-The Python requirement for users is 3.10 or a subsequent version.
-GitHub Actions does the tests on Python 3.10, 3.12, and 3.15.
-Each version also uses `python -O` for the tests.
-The lockfile `uv.lock` records specified dependency versions.
-The metadata in `pyproject.toml` keeps compatible version ranges for the published package.
+The development default is Python 3.12, as specified in `.python-version`.
+GitHub Actions does the tests and package inspections on Python 3.10, 3.12, and 3.15.
 
-## Change inspections
+Do these tests before a commit:
 
-1. Do the tests:
+```sh
+uv run --locked python -m unittest discover -s tests
+uv run --locked python -O -m unittest discover -s tests
+```
 
-   ```sh
-   uv run --locked python -m unittest discover -s tests -v
-   ```
+To examine dependencies for known vulnerabilities:
 
-2. Do the tests with `python -O`:
+```sh
+uv export --locked --no-dev --no-emit-project --output-file /tmp/callisto-runtime.txt
+uv run --locked pip-audit -r /tmp/callisto-runtime.txt --disable-pip
+```
 
-   ```sh
-   uv run --locked python -O -m unittest discover -s tests
-   ```
+To update dependencies, use `uv lock --upgrade`, then `uv sync --locked --managed-python` and do the tests again.
+Dependabot examines dependencies each week.
 
-3. Export the dependencies for the package:
+## Releases
 
-   ```sh
-   uv export --locked --no-dev --no-emit-project --output-file /tmp/callisto-runtime.txt
-   ```
-
-4. Do an inspection of the dependencies for known vulnerabilities:
-
-   ```sh
-   uv run --locked pip-audit -r /tmp/callisto-runtime.txt --disable-pip
-   ```
-
-The dependency inspection does not find all possible vulnerabilities.
-Dependabot examines the uv project each week.
-
-## Update the dependencies
-
-1. Update the lockfile:
-
-   ```sh
-   uv lock --upgrade
-   ```
-
-2. Update the virtual environment:
-
-   ```sh
-   uv sync --locked --managed-python
-   ```
-
-3. Do the procedure in "Change inspections".
-4. Record the changed files in a Git commit.
-
-A lockfile change does not update packages in other users' environments.
-
-## Publish a release
-
-The workflow publishes new versions after all tests pass on a push to `main`.
-Pull requests and other branches do not publish packages.
-If PyPI has the version, the workflow does not publish the version again.
-The changelog must give a release date for each new version.
-
-PyPI Trusted Publishing must identify this repository and the workflow `tests.yml`.
-The GitHub environment name is `pypi`.
-The workflow uses a temporary token from PyPI.
-The workflow does not use a stored API token.
+Set the new version in `callistoDownloader/__init__.py` and add a dated entry to [CHANGELOG.md](CHANGELOG.md).
+After all tests pass, a push to `main` publishes a new version to PyPI.
+An existing PyPI version is not published again.
+The workflow needs PyPI Trusted Publishing for `tests.yml` and the GitHub environment `pypi`.
 
 ## License
 
-The package uses the [MIT license](LICENSE).
-The copyright notice names Vivek Reddy Pininti for 2021-2026.
+[MIT](LICENSE)

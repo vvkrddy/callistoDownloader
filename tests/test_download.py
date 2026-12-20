@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 
 import requests
 from urllib3.response import HTTPResponse
+from urllib3.exceptions import ReadTimeoutError
 
 from callistoDownloader import callistoDownloader as cd
 
@@ -36,7 +37,8 @@ class DownloadTests(unittest.TestCase):
         self.addCleanup(os.chdir, self.previous_directory)
         self.get = patch.object(cd.requests, 'get').start()
         self.addCleanup(patch.stopall)
-        patch.object(cd, 'tqdm', side_effect=lambda values, **kwargs: values).start()
+        self.progress = patch.object(cd, 'tqdm').start()
+        patch.object(cd, 'sleep').start()
 
     def listing(self, *names):
         return response(''.join('<a href="{}">file</a>'.format(name)
@@ -119,7 +121,7 @@ class DownloadTests(unittest.TestCase):
         body.raw.stream.side_effect = lambda *args, **kwargs: interrupted()
         self.get.side_effect = [self.listing('TEST_01.fit.gz'), body]
         with self.assertRaises(requests.ConnectionError):
-            cd.download(2021, 4, 7, '*')
+            cd.download(2021, 4, 7, '*', retries=0)
         self.assertEqual(list(Path('e-Callisto/2021/04/07').iterdir()), [])
 
     def test_existing_file_is_preserved(self):
@@ -250,6 +252,63 @@ class DownloadTests(unittest.TestCase):
                 cd.download(2021, 4, 7, '*')
         files = list(Path('e-Callisto/2021/04/07').iterdir())
         self.assertEqual([file.name for file in files], ['TEST_01.fit.gz'])
+
+    def test_timeout_recovery_and_custom_timeout(self):
+        self.get.side_effect = [requests.ConnectTimeout('slow'),
+                                self.listing('TEST_01.fit.gz'), response(b'data')]
+        cd.download(2021, 4, 7, '*', timeout=(30, 120))
+        self.assertTrue(Path('e-Callisto/2021/04/07/TEST_01.fit.gz').exists())
+        self.assertTrue(all(call.kwargs['timeout'] == (30, 120)
+                            for call in self.get.call_args_list))
+        cd.sleep.assert_called_once_with(1)
+
+    def test_retry_exhaustion_is_bounded(self):
+        self.get.side_effect = requests.ReadTimeout('slow')
+        with self.assertRaises(requests.ReadTimeout):
+            cd.download(2021, 4, 7, '*')
+        self.assertEqual(self.get.call_count, 3)
+        self.assertEqual([call.args[0] for call in cd.sleep.call_args_list], [1, 2])
+
+    def test_partial_transfer_restarts_cleanly(self):
+        body = response()
+        def interrupted(*args, **kwargs):
+            yield b'partial'
+            raise ReadTimeoutError(None, None, 'slow')
+        body.raw.stream.side_effect = interrupted
+        self.get.side_effect = [self.listing('TEST_01.fit.gz'), body, response(b'complete')]
+        cd.download(2021, 4, 7, '*')
+        files = list(Path('e-Callisto/2021/04/07').iterdir())
+        self.assertEqual(len(files), 1)
+        self.assertEqual(files[0].read_bytes(), b'complete')
+
+    def test_certificate_error_is_not_retried(self):
+        self.get.side_effect = requests.exceptions.SSLError('certificate error')
+        with self.assertRaises(requests.exceptions.SSLError):
+            cd.download(2021, 4, 7, '*')
+        self.get.assert_called_once()
+        cd.sleep.assert_not_called()
+
+    def test_scalar_timeout_and_unknown_file_size(self):
+        self.get.side_effect = [self.listing('TEST_01.fit.gz'), response(b'data')]
+        cd.download(2021, 4, 7, '*', timeout=120)
+        self.assertEqual(self.get.call_args.kwargs['timeout'], (120, 120))
+        self.assertIsNone(self.progress.call_args.kwargs['total'])
+
+    def test_progress_counts_bytes(self):
+        self.get.side_effect = [self.listing('TEST_01.fit.gz'),
+                                response(b'data', headers={'Content-Length': '4'})]
+        cd.download(2021, 4, 7, '*')
+        self.assertEqual(self.progress.call_args.kwargs['unit'], 'B')
+        self.assertEqual(self.progress.call_args.kwargs['total'], 4)
+        self.progress.return_value.__enter__.return_value.update.assert_called_once_with(4)
+
+    def test_invalid_network_options_do_not_make_requests(self):
+        for options in ({'timeout': None}, {'timeout': True}, {'timeout': 0},
+                        {'timeout': (1, float('inf'))}, {'timeout': (1,)},
+                        {'retries': -1}, {'retries': 6}, {'retries': True}):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                cd.download(2021, 4, 7, '*', **options)
+        self.get.assert_not_called()
 
     def test_input_validation(self):
         for args in ((2021, 2, 30, '*'), (2021, 4, 7, '../*'),

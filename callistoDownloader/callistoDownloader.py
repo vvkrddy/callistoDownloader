@@ -4,7 +4,9 @@ import errno
 import shutil
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from time import monotonic
+from time import monotonic, sleep
+from math import isfinite
+from urllib3.exceptions import ProtocolError, ReadTimeoutError
 from urllib.parse import urljoin, urlsplit
 from bs4 import BeautifulSoup
 import re
@@ -27,12 +29,12 @@ def _close_redirect(response, **kwargs):
 		response.close()
 
 
-def _get_response(address):
+def _get_response(address, timeout=REQUEST_TIMEOUT):
 	# Examine each redirect before the next HTTP request.
 	for _ in range(6):
 		if urlsplit(address).scheme != 'https':
 			raise ValueError('Only HTTPS archive URLs are allowed')
-		response = requests.get(address, timeout=REQUEST_TIMEOUT, stream=True,
+		response = requests.get(address, timeout=timeout, stream=True,
 								allow_redirects=False, hooks={'response': _close_redirect})
 		if response.is_redirect or response.is_permanent_redirect:
 			location = response.headers.get('Location')
@@ -74,8 +76,21 @@ def _chunks(response, limit, decode_content=True):
 		raise ValueError('Archive response ended before the declared content length')
 
 
-def _listing(address):
-	with _get_response(address) as response:
+def _retry(operation, retries):
+	for attempt in range(retries + 1):
+		try:
+			return operation()
+		except requests.exceptions.SSLError:
+			raise
+		except (requests.Timeout, requests.ConnectionError,
+				requests.exceptions.ChunkedEncodingError, ReadTimeoutError, ProtocolError):
+			if attempt == retries:
+				raise
+			sleep(2 ** attempt)
+
+
+def _listing(address, timeout=REQUEST_TIMEOUT):
+	with _get_response(address, timeout) as response:
 		content = b''.join(_chunks(response, MAX_LISTING_BYTES))
 	return BeautifulSoup(content, 'html.parser')
 
@@ -108,16 +123,21 @@ def _publish_file(source, destination):
 	return True
 
 
-def _download_file(address, destination, limit):
+def _download_file(address, destination, limit, timeout=REQUEST_TIMEOUT):
 	# Complete the file transfer before the destination file creation.
 	with NamedTemporaryFile(dir=destination.parent, delete=False) as temporary:
 		temporary_path = Path(temporary.name)
 		try:
-			with _get_response(address) as response:
+			with _get_response(address, timeout) as response:
 				size = 0
-				for chunk in _chunks(response, limit, decode_content=False):
-					temporary.write(chunk)
-					size += len(chunk)
+				length = response.headers.get('Content-Length')
+				with tqdm(total=int(length) if length is not None else None,
+						desc=destination.name, unit='B', unit_scale=True,
+						unit_divisor=1024, ncols=100) as progress:
+					for chunk in _chunks(response, limit, decode_content=False):
+						temporary.write(chunk)
+						size += len(chunk)
+						progress.update(len(chunk))
 			temporary.close()
 			if _publish_file(temporary_path, destination):
 				return size
@@ -246,16 +266,27 @@ def instrument_codes():
 
 
 
-def download(select_year, select_month, select_day, instruments):
+def download(select_year, select_month, select_day, instruments, *,
+			 timeout=REQUEST_TIMEOUT, retries=2):
 	"""Download archive files for 1 date and 1 instrument ID or prefix.
 
 	select_year, select_month, and select_day must be integers.
 	The date must be correct and not after today.
 	instruments must be an instrument ID, a prefix with a last *, or *.
+	timeout is a positive number or a (connection, read) pair in seconds.
+	retries is an integer from 0 to 5, with a default of 2.
 	The function writes files below e-Callisto in the current directory.
 	The function keeps existing files and removes files that are not fully written after an error.
 	"""
 
+	if isinstance(timeout, (int, float)) and not isinstance(timeout, bool):
+		timeout = (timeout, timeout)
+	if (not isinstance(timeout, tuple) or len(timeout) != 2 or
+			any(isinstance(value, bool) or not isinstance(value, (int, float)) or
+				not isfinite(value) or value <= 0 for value in timeout)):
+		raise ValueError('Timeout must be a positive number or a pair of positive numbers')
+	if type(retries) is not int or not 0 <= retries <= 5:
+		raise ValueError('Retries must be an integer from 0 to 5')
 	if type(select_year) is not int or not 1000 <= select_year <= 9999:
 		raise ValueError('Year must be a 4-digit integer')
 	if type(select_month) is not int or type(select_day) is not int:
@@ -270,7 +301,7 @@ def download(select_year, select_month, select_day, instruments):
 
 	date_path = select_date.strftime('%Y/%m/%d')
 	url_day = url + date_path + '/'
-	soup = _listing(url_day)
+	soup = _retry(lambda: _listing(url_day, timeout), retries)
 	all_files = []
 	for anchor in soup.find_all('a', href=True):
 		name = anchor['href']
@@ -297,12 +328,12 @@ def download(select_year, select_month, select_day, instruments):
 	total_bytes = 0
 	file_label = 'file' if len(req_files) == 1 else 'files'
 	print('{} {} will be downloaded.'.format(len(req_files), file_label))
-	for name in tqdm(req_files, desc='Downloading', ncols=100):
+	for name in req_files:
 		destination = directory / name
 		if destination.resolve().parent != directory:
 			raise ValueError('Download destination escapes its directory')
 		if destination.exists() or destination.is_symlink():
 			continue
-		total_bytes += _download_file(url_day + name, destination,
-			min(MAX_FILE_BYTES, MAX_DOWNLOAD_BYTES - total_bytes))
+		total_bytes += _retry(lambda: _download_file(url_day + name, destination,
+			min(MAX_FILE_BYTES, MAX_DOWNLOAD_BYTES - total_bytes), timeout), retries)
 	print('Download complete for {} on {}'.format(instruments, select_date))
